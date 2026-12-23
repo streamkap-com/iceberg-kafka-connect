@@ -27,6 +27,7 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
 import java.util.regex.Pattern;
 import org.apache.iceberg.IcebergBuild;
 import org.apache.iceberg.relocated.com.google.common.annotations.VisibleForTesting;
@@ -274,8 +275,11 @@ public class IcebergSinkConfig extends AbstractConfig {
     this.catalogProps = PropertyUtil.propertiesWithPrefix(originalProps, CATALOG_PROP_PREFIX);
     this.hadoopProps = PropertyUtil.propertiesWithPrefix(originalProps, HADOOP_PROP_PREFIX);
 
-    this.kafkaProps = Maps.newHashMap(resolveWorkerProps(loadWorkerProps()));
-    kafkaProps.putAll(PropertyUtil.propertiesWithPrefix(originalProps, KAFKA_PROP_PREFIX));
+    Map<String, String> kafkaOverrides =
+        PropertyUtil.propertiesWithPrefix(originalProps, KAFKA_PROP_PREFIX);
+    this.kafkaProps =
+        Maps.newHashMap(resolveWorkerProps(loadWorkerProps(), kafkaOverrides.keySet()));
+    kafkaProps.putAll(kafkaOverrides);
 
     this.autoCreateProps =
         PropertyUtil.propertiesWithPrefix(originalProps, AUTO_CREATE_PROP_PREFIX);
@@ -509,11 +513,22 @@ public class IcebergSinkConfig extends AbstractConfig {
    * The worker file can define config providers and use them in its own values, for example in
    * sasl.jaas.config. The Kafka clients of this sink must not get the provider settings: a client
    * refuses them when the JVM limits org.apache.kafka.automatic.config.providers (CVE-2024-31141).
-   * So the references in the worker file are resolved here, with the providers the file defines, and
-   * the provider settings are left out. Only providers that are really referenced are loaded.
+   * So the references in the worker file are resolved here and the provider settings are left out.
+   * <br>
+   * Only the worker file defines the providers, the sink config cannot change them. Only providers
+   * that are really referenced are loaded, and a value that the sink config overrides is not read.
    */
-  @VisibleForTesting
-  static Map<String, String> resolveWorkerProps(Map<String, String> workerProps) {
+  private static Map<String, String> resolveWorkerProps(
+      Map<String, String> workerProps, Set<String> overriddenKeys) {
+    Map<String, String> values = Maps.newHashMap(workerProps);
+    values
+        .keySet()
+        .removeIf(
+            key ->
+                key.equals(CONFIG_PROVIDERS_PROP)
+                    || key.startsWith(CONFIG_PROVIDERS_PROP + ".")
+                    || overriddenKeys.contains(key));
+
     Map<String, ConfigProvider> providers = Maps.newHashMap();
     try {
       for (String entry : workerProps.getOrDefault(CONFIG_PROVIDERS_PROP, "").split(",")) {
@@ -521,26 +536,32 @@ public class IcebergSinkConfig extends AbstractConfig {
         String prefix = CONFIG_PROVIDERS_PROP + "." + name + ".";
         String className = workerProps.get(prefix + "class");
         boolean referenced =
-            workerProps.values().stream().anyMatch(value -> value.contains("${" + name + ":"));
+            values.values().stream().anyMatch(value -> value.contains("${" + name + ":"));
         if (className != null && referenced) {
           ConfigProvider provider = Utils.newInstance(className.trim(), ConfigProvider.class);
           providers.put(name, provider);
-          provider.configure(PropertyUtil.propertiesWithPrefix(workerProps, prefix + "param."));
+          provider.configure(providerParams(workerProps, prefix + "param."));
         }
       }
 
-      Map<String, String> result =
-          Maps.newHashMap(new ConfigTransformer(providers).transform(workerProps).data());
-      result
-          .keySet()
-          .removeIf(
-              key ->
-                  key.equals(CONFIG_PROVIDERS_PROP) || key.startsWith(CONFIG_PROVIDERS_PROP + "."));
-      return result;
+      return new ConfigTransformer(providers).transform(values).data();
     } catch (ClassNotFoundException e) {
       throw new ConfigException("Config provider of the worker file not found: " + e.getMessage());
     } finally {
       providers.values().forEach(provider -> Utils.closeQuietly(provider, "config provider"));
     }
+  }
+
+  // not PropertyUtil.propertiesWithPrefix: it reads the prefix, so the provider name, as a pattern
+  private static Map<String, String> providerParams(
+      Map<String, String> workerProps, String prefix) {
+    Map<String, String> params = Maps.newHashMap();
+    workerProps.forEach(
+        (key, value) -> {
+          if (key.startsWith(prefix)) {
+            params.put(key.substring(prefix.length()), value);
+          }
+        });
+    return params;
   }
 }
